@@ -1,0 +1,11 @@
+.env
+target/
+.idea/
+*.iml
+.classpath
+.project
+.settings/
+.vscode/
+*.log
+.DS_Store
+load-tests/results/*.json

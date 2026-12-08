@@ -1,0 +1,116 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: scaleurl-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - scaleurl_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+
+  redis:
+    image: redis:7
+    container_name: scaleurl-redis
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:4-management
+    container_name: scaleurl-rabbitmq
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USERNAME:?Set RABBITMQ_USERNAME in .env}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}
+    volumes:
+      # Message store only. The Erlang cookie stays in the container layer so
+      # Docker Desktop does not leave a root-owned cookie on the volume.
+      - scaleurl_rabbitmq_data:/var/lib/rabbitmq/mnesia
+      - ./docker/rabbitmq/20-scaleurl.conf:/etc/rabbitmq/conf.d/20-scaleurl.conf:ro
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    restart: unless-stopped
+
+  api:
+    build: .
+    image: scaleurl:local
+    container_name: scaleurl-api
+    environment: &app-env
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB}
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD}
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_DATA_REDIS_PORT: "6379"
+      SPRING_RABBITMQ_HOST: rabbitmq
+      SPRING_RABBITMQ_PORT: "5672"
+      SPRING_RABBITMQ_USERNAME: ${RABBITMQ_USERNAME}
+      SPRING_RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD}
+      SCALEURL_BASE_URL: ${SCALEURL_BASE_URL:-http://localhost:8080}
+      SCALEURL_EXPERIMENTS_DIRECTORY: /experiments
+      TZ: Asia/Kolkata
+    volumes:
+      - ./load-tests/results:/experiments:ro
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      # Readiness: dependencies are connected and Flyway has finished.
+      # GET /api/v1/health stays a process liveness check and does not prove this.
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  worker:
+    image: scaleurl:local
+    container_name: scaleurl-worker
+    environment:
+      <<: *app-env
+      SCALEURL_PROCESS: worker
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    healthcheck:
+      # The worker has no HTTP port. This checks that PID 1 is the worker main class.
+      test: ["CMD-SHELL", "grep -aq AnalyticsWorkerApplication /proc/1/cmdline"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 40s
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+volumes:
+  scaleurl_postgres_data:
+    name: scaleurl_postgres_data
+  scaleurl_rabbitmq_data:
+    name: scaleurl_rabbitmq_data
